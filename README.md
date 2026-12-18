@@ -1,214 +1,275 @@
 # TodoListAPI
 
-### ASP.NET Core application combining MVC and authenticated REST API workflows with Identity, per-user todo ownership, EF Core Code-First, and SQL Server
+### ASP.NET Core MVC and REST API application with Identity, user-level authorization, EF Core and SQL Server
 
-TodoListAPI is a **.NET 10 / ASP.NET Core** application for managing personal todo lists and tasks through both an MVC interface and authenticated REST API endpoints.
+TodoListAPI is a .NET 10 application for managing personal todo lists and tasks through an MVC interface and authenticated REST API endpoints.
 
-ASP.NET Core Identity provides user registration and authentication, while todo data is scoped to the authenticated user. Entity Framework Core Code-First and migrations manage the SQL Server persistence model.
+Both interfaces operate on the same SQL Server database and enforce resource ownership using the authenticated user's Identity identifier.
+
+The implementation covers authentication, user-scoped data access, asynchronous database operations, dedicated API contracts and EF Core Code-First migrations.
 
 ---
 
-## Application Flow
+## Engineering Highlights
 
-```text
-                     ┌─────────────────┐
-                     │ Authenticated   │
-                     │      User       │
-                     └────────┬────────┘
-                              │
-                 ┌────────────┴────────────┐
-                 ↓                         ↓
-          ASP.NET Core MVC           REST API
-          ProfileController       TodoApiController
-                 │                         │
-                 └────────────┬────────────┘
-                              ↓
-                    ApplicationDbContext
-                              ↓
-                    Entity Framework Core
-                              ↓
-                         SQL Server
+| Area | Implementation |
+|---|---|
+| Authentication | ASP.NET Core Identity with cookie-based authentication |
+| Authorization | Controller-level authorization and resource ownership checks |
+| Data isolation | User-scoped queries for lists and tasks |
+| API design | Dedicated request and response contracts with HTTP status codes |
+| Data access | Asynchronous EF Core queries, LINQ projections and read-only tracking optimization |
+| Database management | SQL Server, Code-First migrations and relational data modeling |
+| Browser workflows | Razor views, POST-based operations and anti-forgery validation |
+
+---
+
+## Application Architecture
+
+The application exposes two interfaces that share authentication, persistence and resource ownership rules.
+
+| Component | Responsibility |
+|---|---|
+| ASP.NET Core Identity | Account registration, authentication and user sessions |
+| ProfileController | MVC workflows for managing lists and tasks |
+| TodoApiController | Authenticated REST API endpoints |
+| TodoContracts | Request and response models for API communication |
+| ApplicationDbContext | Identity persistence and todo data access |
+| SQL Server | Relational storage for application and Identity data |
+
+Both controllers receive their dependencies through ASP.NET Core dependency injection.
+
+[View application configuration](TodoListAPI/Program.cs)
+
+---
+
+## Authentication and Resource Ownership
+
+ASP.NET Core Identity manages user registration, login, logout and authenticated sessions.
+
+Both the MVC and API controllers require authentication through the `[Authorize]` attribute.
+
+The application resolves the current user's identifier through `UserManager<IdentityUser>` and uses it to constrain database queries.
+
+### List ownership
+
+Before adding a task, the application verifies that the requested list belongs to the authenticated user.
+
+```csharp
+var listExists = await _context.TodoLists.AnyAsync(list =>
+    list.TodoListId == listId &&
+    list.UserId == userId);
 ```
 
-The same user-owned todo data is available through two application surfaces:
+If the list does not exist or belongs to another user, the operation returns `404 Not Found`.
 
-- Razor-based MVC workflows for interactive browser usage;
-- authenticated REST endpoints for programmatic access.
+### Task ownership
 
-Both paths enforce ownership against the currently authenticated Identity user.
+Task completion checks ownership through the parent list.
 
----
-
-## Authentication & User Ownership
-
-ASP.NET Core Identity manages account registration, login, logout, and authenticated user sessions.
-
-Todo lists are associated with an Identity user through `UserId`.
-
-Before accessing or modifying user-owned resources, the application resolves the current user through `UserManager<IdentityUser>` and constrains database operations by that user's identifier.
-
-For operations involving an existing list or task, ownership is verified before the modification is allowed.
-
-```text
-Authenticated user
-        ↓
-Resolve UserId
-        ↓
-Find list or task owned by UserId
-        ↓
-Resource exists?
-   ├── No  → Not Found
-   └── Yes → Perform operation
+```csharp
+var task = await _context.TodoTasks
+    .Include(task => task.TodoList)
+    .FirstOrDefaultAsync(task =>
+        task.TodoTaskId == taskId &&
+        task.TodoList.UserId == userId);
 ```
 
-This ownership enforcement is applied to both the MVC and REST API workflows.
+This ensures that task operations are scoped to lists owned by the authenticated user.
+
+[View REST API controller](TodoListAPI/Controllers/Api/TodoApiController.cs) · [View MVC controller](TodoListAPI/Controllers/ProfileController.cs)
 
 ---
 
-## MVC Workflows
+## MVC Interface
 
-The authenticated MVC area allows users to:
+Authenticated users can:
 
-- view their own todo lists;
-- create a new list;
-- add tasks to a list;
-- mark tasks as completed.
+- View their personal todo lists and associated tasks
+- Create new lists
+- Add tasks to existing lists
+- Mark tasks as completed
 
-The profile view loads the authenticated user's lists together with their related tasks.
+The profile page loads the user's lists together with their related tasks using an asynchronous EF Core query.
 
-Read-only queries use `AsNoTracking()` where entity tracking is not required.
+```csharp
+var lists = await _context.TodoLists
+    .Where(list => list.UserId == userId)
+    .Include(list => list.Tasks)
+    .AsNoTracking()
+    .ToListAsync();
+```
 
-MVC state-changing actions use POST requests with anti-forgery validation:
+`Include()` loads the related tasks, while `AsNoTracking()` avoids unnecessary entity tracking for read-only presentation.
+
+MVC operations that modify application data use POST requests with anti-forgery validation.
 
 ```csharp
 [HttpPost]
 [ValidateAntiForgeryToken]
 ```
 
-The application therefore combines authentication, resource ownership checks, and standard ASP.NET Core CSRF protection for browser-based workflows.
+[View Razor implementation](TodoListAPI/Views/Profile/Index.cshtml)
 
 ---
 
 ## REST API
 
-Authenticated todo operations are also exposed through REST endpoints.
+The REST API exposes authenticated endpoints for managing user-owned lists and tasks.
 
-| Method | Endpoint | Purpose |
-| --- | --- | --- |
-| `GET` | `/api/todolists` | Get the authenticated user's lists and tasks |
-| `POST` | `/api/todolists` | Create a new todo list |
-| `POST` | `/api/todolists/{listId}/tasks` | Add a task to an owned list |
-| `PUT` | `/api/todotasks/{taskId}/done` | Mark an owned task as completed |
+| Method | Endpoint | Purpose | Success response |
+|---|---|---|---|
+| `GET` | `/api/todolists` | Retrieve the user's lists and tasks | `200 OK` |
+| `POST` | `/api/todolists` | Create a new list | `201 Created` |
+| `POST` | `/api/todolists/{listId}/tasks` | Add a task to an owned list | `200 OK` |
+| `PUT` | `/api/todotasks/{taskId}/done` | Mark an owned task as completed | `204 No Content` |
 
-The API is protected with `[Authorize]` and uses the authenticated ASP.NET Core Identity user when querying or modifying resources.
+The API uses the same ASP.NET Core Identity authentication session as the MVC interface. API clients must supply a valid authentication cookie.
 
-For example, list ownership is checked before a task can be added:
+### Create a list
 
-```csharp
-var listExists = await _context.TodoLists
-    .AnyAsync(list =>
-        list.TodoListId == listId &&
-        list.UserId == userId);
+`POST /api/todolists`
+
+```json
+{
+  "title": "Project planning"
+}
 ```
 
-A user therefore cannot add tasks to another user's list simply by supplying a different list identifier.
+### Add a task
+
+`POST /api/todolists/1/tasks`
+
+```json
+{
+  "title": "Review application requirements"
+}
+```
+
+### Retrieve lists and tasks
+
+`GET /api/todolists`
+
+Example response:
+
+```json
+[
+  {
+    "todoListId": 1,
+    "title": "Project planning",
+    "tasks": [
+      {
+        "todoTaskId": 1,
+        "title": "Review application requirements",
+        "status": false
+      }
+    ]
+  }
+]
+```
+
+### Mark a task as completed
+
+`PUT /api/todotasks/1/done`
+
+The operation updates the task status and returns `204 No Content` on success.
+
+The identifiers shown above are illustrative. Use the identifiers returned by the application when testing the endpoints.
+
+### Error responses
+
+| Status | Scenario |
+|---|---|
+| `400 Bad Request` | Missing or invalid request data |
+| `401 Unauthorized` | Missing or invalid authentication |
+| `404 Not Found` | Requested list or task does not exist or is not owned by the authenticated user |
+
+[View REST API implementation](TodoListAPI/Controllers/Api/TodoApiController.cs)
 
 ---
 
 ## API Contracts
 
-The REST API uses dedicated request and response contracts instead of exposing EF Core entities directly.
+The API uses dedicated C# records to define request and response models.
 
-Request contracts include `CreateListRequest` and `AddTaskRequest`.
+| Contract | Purpose |
+|---|---|
+| `CreateListRequest` | Input for creating a todo list |
+| `AddTaskRequest` | Input for adding a task |
+| `TodoListResponse` | List identifier, title and associated tasks |
+| `TodoTaskResponse` | Task identifier, title and completion status |
 
-Response contracts include `TodoListResponse` and `TodoTaskResponse`.
+LINQ projections map database entities into response contracts before JSON serialization.
 
-The API projects database data into these response models before serialization.
+This keeps the public API structure separate from EF Core navigation properties and excludes internal ownership identifiers from the response.
 
-```text
-EF Core entities
-       ↓
-LINQ projection
-       ↓
-API response contracts
-       ↓
-JSON response
-```
-
-This keeps the HTTP contract separate from persistence navigation properties and avoids relying on serializer cycle-handling workarounds.
+[View API contracts](TodoListAPI/Contracts/TodoContracts.cs)
 
 ---
 
 ## Data Model
 
-The application uses two todo entities in addition to the ASP.NET Core Identity schema.
+The application extends the ASP.NET Core Identity persistence model with two entities.
 
 ### TodoList
 
-Represents a collection owned by an authenticated user and contains `TodoListId`, `Title`, `UserId`, and its related `Tasks`.
+| Property | Purpose |
+|---|---|
+| `TodoListId` | Primary key |
+| `Title` | List name |
+| `UserId` | Identifier of the owning Identity user |
+| `Tasks` | Collection of related tasks |
 
 ### TodoTask
 
-Represents an individual task belonging to a todo list, with `TodoTaskId`, `Title`, `Status`, and `TodoListId`.
+| Property | Purpose |
+|---|---|
+| `TodoTaskId` | Primary key |
+| `Title` | Task description |
+| `Status` | Completion state |
+| `TodoListId` | Foreign key referencing the parent list |
+| `TodoList` | Navigation property to the parent list |
 
-The resulting relationship is:
+Each user can own multiple lists, and each list can contain multiple tasks.
 
-```text
-IdentityUser
-     1
-     │
-     └────── *
-           TodoList
-               1
-               │
-               └────── *
-                     TodoTask
-```
+[View TodoList](TodoListAPI/Models/TodoList.cs) · [View TodoTask](TodoListAPI/Models/TodoTask.cs)
 
 ---
 
-## EF Core Code-First & Migrations
+## EF Core and Database Migrations
 
-The persistence model is managed with **Entity Framework Core Code-First**.
+The application uses Entity Framework Core Code-First with SQL Server.
 
-`ApplicationDbContext` extends the ASP.NET Core Identity database context and adds the application entities:
+`ApplicationDbContext` extends the Identity database context and provides access to the application entities.
 
 ```csharp
 public DbSet<TodoList> TodoLists => Set<TodoList>();
 public DbSet<TodoTask> TodoTasks => Set<TodoTask>();
 ```
 
-Database evolution is captured through EF Core migrations stored in the project.
+The included migrations create the Identity schema and the relational tables required for todo lists and tasks.
 
-```text
-C# models
-    ↓
-ApplicationDbContext
-    ↓
-EF Core migrations
-    ↓
-SQL Server schema
-```
+Database operations use asynchronous EF Core methods, including `AnyAsync()`, `FirstOrDefaultAsync()`, `ToListAsync()` and `SaveChangesAsync()`.
 
-In this Code-First workflow, the application models define the database structure while migrations capture and apply schema evolution over time.
+[View ApplicationDbContext](TodoListAPI/Data/ApplicationDbContext.cs) · [View migrations](TodoListAPI/Data/Migrations)
 
 ---
 
 ## Configuration
 
-The SQL Server connection is configured through `ConnectionStrings:TodoConnection`.
+The SQL Server connection string is configured in `TodoListAPI/appsettings.json` using the `ConnectionStrings:TodoConnection` configuration key.
 
-The application validates that the connection string exists during startup before registering `ApplicationDbContext`.
+The default development configuration uses:
 
-The default local configuration uses:
+| Setting | Value |
+|---|---|
+| SQL Server instance | `.\SQLEXPRESS` |
+| Database | `TodoDB` |
+| Authentication | Windows Integrated Security |
 
-```text
-Server: .\SQLEXPRESS
-Database: TodoDB
-Authentication: Windows Integrated Security
-```
+The application checks for the connection string during startup before registering the database context.
 
-ASP.NET Core dependency injection provides both `ApplicationDbContext` and `UserManager<IdentityUser>` to the controllers that require them.
+Adjust the connection string to match your local SQL Server environment.
 
 ---
 
@@ -218,84 +279,91 @@ ASP.NET Core dependency injection provides both `ApplicationDbContext` and `User
 
 - .NET 10 SDK
 - SQL Server or SQL Server Express
-- EF Core CLI tooling for applying migrations
+- Entity Framework Core CLI tools (`dotnet-ef` 10.x) for command-line database setup
+- Visual Studio 2026 or another compatible development environment (optional)
 
-### 1. Restore dependencies
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/AlanRacic/TodoListAPI.git
+cd TodoListAPI
+```
+
+### 2. Restore dependencies
 
 ```bash
 dotnet restore
 ```
 
-### 2. Create or update the database
+### 3. Configure the database
 
-From the repository root:
+Review the `TodoConnection` connection string in `TodoListAPI/appsettings.json` and update it if required.
+
+### 4. Apply the database migrations
+
+From the repository root, run:
 
 ```bash
-dotnet ef database update --project TodoListAPI/TodoListAPI.csproj
+dotnet ef database update --project TodoListAPI --startup-project TodoListAPI
 ```
 
-This applies the existing EF Core migrations and creates the Identity and todo schema in `TodoDB`.
+Alternatively, use the Visual Studio Package Manager Console with `TodoListAPI` selected as the default project:
 
-### 3. Run the application
+```powershell
+Update-Database
+```
+
+This creates or updates the database, including the Identity and todo schemas.
+
+### 5. Run the application
 
 ```bash
-dotnet run --project TodoListAPI/TodoListAPI.csproj
+dotnet run --project TodoListAPI --launch-profile https
 ```
 
 Default development addresses:
 
-```text
-https://localhost:7265
-http://localhost:5107
-```
+| Protocol | Address |
+|---|---|
+| HTTPS | `https://localhost:7265` |
+| HTTP | `http://localhost:5107` |
 
-### 4. Use the application
+### 6. Explore the application
 
-Create an account through ASP.NET Core Identity, sign in, and open **My Lists** to create todo lists and tasks.
+1. Open the application in your browser.
+2. Register a new account and sign in.
+3. Open **My Lists**.
+4. Create a list and add several tasks.
+5. Mark a task as completed.
+6. Open `/api/todolists` in the same authenticated browser session to inspect the JSON response.
 
-Each authenticated account works with its own user-scoped data.
+To observe user-level data isolation, sign out and register a second account. The second account starts with its own empty collection of lists.
 
 ---
 
 ## Technology Stack
 
-**Backend**  
-C# · .NET 10 · ASP.NET Core · ASP.NET Core MVC · REST API
-
-**Authentication & Authorization**  
-ASP.NET Core Identity · Authorization · Per-User Resource Ownership
-
-**Data**  
-Entity Framework Core · SQL Server · Code-First · EF Core Migrations · LINQ
-
-**UI**  
-Razor Views · Bootstrap
-
-**API Design**  
-Controller-based REST endpoints · Request/Response Contracts · Async EF Core Operations
+| Area | Technologies |
+|---|---|
+| Language | C# |
+| Framework | .NET 10, ASP.NET Core MVC, ASP.NET Core Web API |
+| Authentication | ASP.NET Core Identity, cookie authentication |
+| Authorization | Controller authorization, resource ownership checks |
+| Data access | Entity Framework Core, LINQ |
+| Database | SQL Server |
+| Database management | Code-First migrations |
+| API design | REST endpoints, request and response contracts, JSON |
+| Presentation | Razor, Bootstrap |
 
 ---
 
 ## Design Scope
 
-TodoListAPI is intentionally a **focused multi-user ASP.NET Core application** demonstrating how MVC and REST API workflows can operate over the same Identity-backed data model.
+TodoListAPI focuses on authenticated application workflows, resource ownership and relational data access across MVC and REST API interfaces.
 
-Key design choices include:
+The controllers use `ApplicationDbContext` directly to keep the implementation straightforward and make authorization checks, query composition and persistence operations easy to inspect.
 
-- ASP.NET Core Identity for registration and authentication;
-- user-scoped todo lists through the Identity user identifier;
-- explicit ownership validation before modifying lists or tasks;
-- both Razor MVC and authenticated REST API access to todo data;
-- anti-forgery validation for MVC state-changing requests;
-- dedicated API request and response contracts;
-- direct `ApplicationDbContext` usage without unnecessary repository abstraction;
-- asynchronous EF Core database operations;
-- `AsNoTracking()` for read-only queries;
-- Code-First database management through EF Core migrations.
-
-The project intentionally does not introduce service or repository layers, JWT authentication, distributed infrastructure, or cloud deployment where the current application scope does not require them.
-
-A larger todo platform could introduce richer task lifecycle operations, list and task deletion or editing, role-based administration, independent API authentication, automated testing, service-layer abstractions, pagination, observability, containerization, or cloud deployment as those requirements become justified.
+The project demonstrates how multiple users can manage their own data within a shared application and database.
 
 ---
 
